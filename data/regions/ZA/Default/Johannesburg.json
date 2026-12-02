@@ -1,0 +1,24 @@
+{
+  "region_name": "South Africa - Johannesburg",
+  "google_module": {
+    "base_lat": -26.2041,
+    "base_lon": 28.0473,
+    "lang_params": "hl=en-ZA&gl=ZA",
+    "valid_url_suffix": "co.za"
+  },
+  "trust_module": {
+    "white_urls": [],
+    "static_urls": [
+      "https://www.timeslive.co.za/",
+      "https://www.enca.com/",
+      "https://www.businessday.co.za/",
+      "https://www.sabc.co.za/",
+      "https://www.mg.co.za/",
+      "https://www.dailymaverick.co.za/",
+      "https://www.fnb.co.za/",
+      "https://www.vodacom4business.co.za/",
+      "https://www.mtn.co.za/",
+      "https://www.gauteng.gov.za/"
+    ]
+  }
+}

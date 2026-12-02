@@ -846,6 +846,23 @@
               ]
             }
           ]
+        },
+        {
+          "id": "ZA",
+          "name": "South Africa (南非)",
+          "keyword_file": "kw_ZA.txt",
+          "states": [
+            {
+              "id": "Default",
+              "name": "Default State",
+              "cities": [
+                {
+                  "id": "Johannesburg",
+                  "name": "Johannesburg (约翰内斯堡)"
+                }
+              ]
+            }
+          ]
         }
       ]
     }
