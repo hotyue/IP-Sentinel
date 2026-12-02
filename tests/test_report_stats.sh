@@ -66,7 +66,7 @@ if [[ "$actual" != "$expected" ]]; then
   exit 1
 fi
 
-last_snapshot="$(printf '%s\n' "$LOG_CONTENT" | awk '$5 == "[SCORE]" && ($6 == "[Google]" || $6 == "[Trust  ]") {line = $0} END {print line}')"
+last_snapshot="$(printf '%s\n' "$LOG_CONTENT" | awk -v rd="2026-10-14" '$5 == "[SCORE]" && substr($0, 2, 10) == rd {m = $6; gsub(/[\[\] ]/, "", m); if (m == "Google" || m == "Trust") line = $0} END {print line}')"
 [[ "$last_snapshot" == *"自检结论: ✅ 信用净化完成"* ]]
 
 echo "report stats regression passed: $actual"

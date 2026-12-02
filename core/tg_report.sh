@@ -137,10 +137,11 @@ if [ -z "$LOG_CONTENT" ]; then
 EOT
 else
     report_latest_snapshot() {
-        printf '%s\n' "$LOG_CONTENT" | awk '$5 == "[SCORE]" && ($6 == "[Google]" || $6 == "[Trust  ]") {line = $0} END {print line}'
+        # 与统计口径对齐：只取报告日期当天的最后一条 SCORE（Trust 标签含空格，需剥离后再比模块名）
+        printf '%s\n' "$LOG_CONTENT" | awk -v rd="$REPORT_UTC_DATE" '$5 == "[SCORE]" && substr($0, 2, 10) == rd {m = $6; gsub(/[\[\] ]/, "", m); if (m == "Google" || m == "Trust") line = $0} END {print line}'
     }
 
-    # 抓取末次执行模块的运行态势图
+    REPORT_UTC_DATE=$(date -u '+%Y-%m-%d')
     LAST_LOG_LINE=$(report_latest_snapshot)
     LAST_MOD=$(echo "$LAST_LOG_LINE" | awk '{mod=$6; gsub(/[\[\] ]/, "", mod); print mod}')
     if { [ "$LAST_MOD" == "Google" ] && [ "$ENABLE_GOOGLE" != "true" ]; } || \
@@ -149,14 +150,14 @@ else
         LAST_MOD=""
     fi
     LAST_TIME=$(echo "$LAST_LOG_LINE" | awk '{ts=$1; sub(/^\[/, "", ts); print ts, $2}')
-    LAST_SCORE=$(echo "$LAST_LOG_LINE" | awk '{$1=$2=$3=$4=$5=$6=$7=""; sub(/^ */, ""); print}')
+    # 以「自检结论:」为锚点截取，避免固定字段数对 Trust 标签（[Trust  ] 被空白切分）错位
+    LAST_SCORE=$(echo "$LAST_LOG_LINE" | sed -E 's/^.*自检结论:[[:space:]]*//')
 
     # START 只表示发起量；SCORE 是结束判据，成功率只按已结束轮次归一化
     if [ ! -r "$STATS_SCRIPT" ] || [ ! -x "$STATS_SCRIPT" ] || [ ! -s "$STATS_SCRIPT" ]; then
         echo "❌ 战报统计组件缺失：$STATS_SCRIPT" >> "${INSTALL_DIR}/logs/error.log"
         exit 1
     fi
-    REPORT_UTC_DATE=$(date -u '+%Y-%m-%d')
     STATS=$(printf '%s\n' "$LOG_CONTENT" | "$STATS_SCRIPT" "$REPORT_UTC_DATE")
     read -r G_TOTAL G_ENDED G_SUCCESS G_FAILED G_WARN G_ABORT \
              T_TOTAL T_ENDED T_SUCCESS T_FAILED <<< "${STATS:-}" || true
