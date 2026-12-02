@@ -695,6 +695,16 @@
               ]
             },
             {
+              "id": "TN",
+              "name": "Tennessee (田纳西州)",
+              "cities": [
+                {
+                  "id": "Nashville",
+                  "name": "Nashville (纳什维尔)"
+                }
+              ]
+            },
+            {
               "id": "TX",
               "name": "Texas (得克萨斯州)",
               "cities": [

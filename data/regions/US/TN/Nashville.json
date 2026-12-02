@@ -1,0 +1,25 @@
+{
+  "region_name": "United States - Tennessee (Nashville)",
+  "google_module": {
+    "base_lat": 36.1627,
+    "base_lon": -86.7816,
+    "lang_params": "hl=en-US&gl=US",
+    "valid_url_suffix": "com"
+  },
+  "trust_module": {
+    "white_urls": [],
+    "static_urls": [
+      "https://www.amazon.com/",
+      "https://www.walmart.com/",
+      "https://www.irs.gov/",
+      "https://www.chase.com/",
+      "https://www.target.com/",
+      "https://www.weather.gov/",
+      "https://www.usa.gov/",
+      "https://www.tn.gov/",
+      "https://www.nashville.gov/",
+      "https://www.cnn.com/",
+      "https://www.cbsnews.com/"
+    ]
+  }
+}
