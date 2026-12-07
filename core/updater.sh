@@ -5,8 +5,9 @@
 # 核心功能: 指纹防惊群错峰轮换、LBS 底层静默分发、深度探针签名防伪
 # ==========================================================
 
-INSTALL_DIR="/opt/ip_sentinel"
-CONFIG_FILE="${INSTALL_DIR}/config.conf"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="${INSTALL_DIR:-/opt/ip_sentinel}"
+CONFIG_FILE="${CONFIG_FILE:-${INSTALL_DIR}/config.conf}"
 UA_TIME_FILE="${INSTALL_DIR}/core/.ua_last_update"
 
 REPO_RAW_URL="https://raw.githubusercontent.com/hotyue/IP-Sentinel/main"
@@ -16,6 +17,14 @@ if [ ! -f "$CONFIG_FILE" ]; then
     exit 1
 fi
 source "$CONFIG_FILE"
+INSTALL_DIR="${INSTALL_DIR:-/opt/ip_sentinel}"
+LOG_FILE="${LOG_FILE:-${INSTALL_DIR}/logs/sentinel.log}"
+
+if [ -f "${SCRIPT_DIR}/net_bind.sh" ]; then
+    source "${SCRIPT_DIR}/net_bind.sh"
+elif [ -f "${INSTALL_DIR}/core/net_bind.sh" ]; then
+    source "${INSTALL_DIR}/core/net_bind.sh"
+fi
 
 # --- [全局态势日志系统] ---
 log() {
@@ -37,18 +46,33 @@ log() {
 log "Updater" "INFO " "========== 触发后台静默 OTA 热数据更新 =========="
 
 # ==========================================================
-# [网络路由锁定] 构建强锚定出站屏障，彻底阻断跨协议溢出逃逸
+# [网络路由锁定] 多出口容灾拉取器 (按绑定出口依次尝试，全阻断时默认路由兜底)
 # ==========================================================
-CURL_CMD="curl -${IP_PREF:-4} -sL"
-
-if [ -n "$BIND_IP" ]; then
-    RAW_BIND_IP=$(echo "$BIND_IP" | tr -d '[]')
-    if ! ip addr show 2>/dev/null | grep -qw "$RAW_BIND_IP"; then
-        log "Updater" "WARN " "检测到绑定的出口 IP ($RAW_BIND_IP) 已丢失，自动退回默认路由！"
-    else
-        CURL_CMD="$CURL_CMD --interface $RAW_BIND_IP"
-    fi
+UPDATER_TARGETS=()
+if type net_list_targets >/dev/null 2>&1; then
+    mapfile -t UPDATER_TARGETS < <(net_list_targets)
 fi
+
+updater_fetch() {
+    local url="$1"
+    local out_file="$2"
+    rm -f "$out_file" 2>/dev/null || true
+
+    local spec
+    for spec in "${UPDATER_TARGETS[@]}"; do
+        [ -z "$spec" ] && continue
+        if net_build_curl_args "$spec" "false"; then
+            curl "${NET_CURL_ARGS[@]}" --connect-timeout 8 -m 20 -sL "$url" -o "$out_file" 2>/dev/null
+            if [ -s "$out_file" ]; then
+                return 0
+            fi
+        fi
+    done
+
+    # 全部绑定出口受阻时 (例如纯 IPv6 绑定拉取 GitHub)，降级默认路由兜底
+    curl --connect-timeout 8 -m 20 -sL "$url" -o "$out_file" 2>/dev/null
+    [ -s "$out_file" ]
+}
 
 # ==========================================================
 # [指纹池滚动更新] 错峰调度防惊群风暴算法
@@ -69,7 +93,7 @@ DIFF=$((NOW - LAST_UPDATE))
 
 if [ "$DIFF" -ge 2592000 ] || [ "$LAST_UPDATE" -eq 0 ]; then
     TMP_UA="/tmp/ip_sentinel_ua.txt"
-    $CURL_CMD "${REPO_RAW_URL}/data/user_agents.txt" -o "$TMP_UA"
+    updater_fetch "${REPO_RAW_URL}/data/user_agents.txt" "$TMP_UA" || true
     
     if [ -s "$TMP_UA" ]; then
         mv "$TMP_UA" "${INSTALL_DIR}/data/user_agents.txt"
@@ -88,7 +112,7 @@ fi
 # [态势感知热更] 动态注入本土高权热搜及战区 LBS 规则
 # ----------------------------------------------------------
 TMP_KW="/tmp/ip_sentinel_kw.txt"
-$CURL_CMD "${REPO_RAW_URL}/data/keywords/kw_${REGION_CODE}.txt" -o "$TMP_KW"
+updater_fetch "${REPO_RAW_URL}/data/keywords/kw_${REGION_CODE}.txt" "$TMP_KW" || true
 
 if [ -s "$TMP_KW" ]; then
     mv "$TMP_KW" "${INSTALL_DIR}/data/keywords/kw_${REGION_CODE}.txt"
@@ -104,7 +128,7 @@ if [ -n "$REGION_JSON_FILE" ] && [ -f "$REGION_JSON_FILE" ]; then
     REL_PATH=${REGION_JSON_FILE#*${INSTALL_DIR}/}
     TMP_JSON="/tmp/ip_sentinel_region.json"
     
-    $CURL_CMD "${REPO_RAW_URL}/${REL_PATH}" -o "$TMP_JSON"
+    updater_fetch "${REPO_RAW_URL}/${REL_PATH}" "$TMP_JSON" || true
     
     if [ -s "$TMP_JSON" ]; then
         mv "$TMP_JSON" "$REGION_JSON_FILE"
@@ -119,7 +143,7 @@ fi
 # [容灾校验] 外置供应链投毒防线与底层签名嗅探
 # ==========================================================
 TMP_PROBE="/tmp/ip_sentinel_probe.sh"
-$CURL_CMD "https://raw.githubusercontent.com/xykt/IPQuality/main/ip.sh" -o "$TMP_PROBE"
+updater_fetch "https://raw.githubusercontent.com/xykt/IPQuality/main/ip.sh" "$TMP_PROBE" || true
 
 # 严格过滤无标识或 HTML 劫持阻断页面，免疫上游源的降级攻击
 if [ -s "$TMP_PROBE" ] && grep -q "xykt" "$TMP_PROBE" 2>/dev/null; then
@@ -135,9 +159,13 @@ fi
 # [空间瘦身] 长效健康清理与爆栈预防机制
 # ==========================================================
 if [ -f "$LOG_FILE" ]; then
-    tail -n 2000 "$LOG_FILE" > "${LOG_FILE}.tmp"
+    TARGET_CNT=${#UPDATER_TARGETS[@]}
+    [ "$TARGET_CNT" -lt 1 ] && TARGET_CNT=1
+    KEEP_LINES=$((2000 * TARGET_CNT))
+    [ "$KEEP_LINES" -gt 10000 ] && KEEP_LINES=10000
+    tail -n "$KEEP_LINES" "$LOG_FILE" > "${LOG_FILE}.tmp"
     mv "${LOG_FILE}.tmp" "$LOG_FILE"
-    log "Updater" "INFO " "🧹 系统日志已完成定期清理瘦身 (保留最新 2000 行)"
+    log "Updater" "INFO " "🧹 系统日志已完成定期清理瘦身 (保留最新 ${KEEP_LINES} 行)"
 fi
 
 log "Updater" "INFO " "========== OTA 养料注入与系统维护结束 =========="
