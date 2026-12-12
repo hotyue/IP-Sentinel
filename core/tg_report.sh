@@ -7,13 +7,24 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATS_SCRIPT="${SCRIPT_DIR}/extract_report_stats.sh"
-INSTALL_DIR="/opt/ip_sentinel"
-CONFIG_FILE="${INSTALL_DIR}/config.conf"
-LOG_FILE="${INSTALL_DIR}/logs/sentinel.log"
+INSTALL_DIR="${INSTALL_DIR:-/opt/ip_sentinel}"
+CONFIG_FILE="${CONFIG_FILE:-${INSTALL_DIR}/config.conf}"
+LOG_FILE="${LOG_FILE:-${INSTALL_DIR}/logs/sentinel.log}"
 
 # --- [基础自检] ---
 if [ ! -f "$CONFIG_FILE" ]; then exit 1; fi
 source "$CONFIG_FILE"
+INSTALL_DIR="${INSTALL_DIR:-/opt/ip_sentinel}"
+LOG_FILE="${LOG_FILE:-${INSTALL_DIR}/logs/sentinel.log}"
+
+if [ -f "${SCRIPT_DIR}/net_bind.sh" ]; then
+    source "${SCRIPT_DIR}/net_bind.sh"
+elif [ -f "${INSTALL_DIR}/core/net_bind.sh" ]; then
+    source "${INSTALL_DIR}/core/net_bind.sh"
+else
+    echo "缺少网络绑定引擎 net_bind.sh！退出执行。"
+    exit 1
+fi
 
 if [ -z "$TG_TOKEN" ] || [ -z "$CHAT_ID" ]; then
     echo "⚠️ 未配置 Telegram 机器人参数，取消播报。"
@@ -47,61 +58,60 @@ fi
 NODE_ALIAS="${NODE_ALIAS:-$NODE_NAME}"
 
 # ----------------------------------------------------------
-# [容灾探针 1] 底层路由锁定与多节点出口 IP 嗅探
+# [容灾探针] 统一多出口/双栈实时 IP 与 ISP 情报探测
 # ----------------------------------------------------------
-CURL_BIND_OPT=""
-DYNAMIC_IP_PREF="-${IP_PREF:-4}"
-
-if [[ -n "$BIND_IP" && "$BIND_IP" =~ ^[0-9a-fA-F:\.]+$ ]]; then
-    RAW_BIND_IP=$(echo "$BIND_IP" | tr -d '[]')
-    if ! ip addr show 2>/dev/null | grep -qw "$RAW_BIND_IP"; then
-        CURL_BIND_OPT=""
-    else
-        CURL_BIND_OPT="--interface $BIND_IP"
-        if [[ "$BIND_IP" == *":"* ]]; then
-            DYNAMIC_IP_PREF="-6"
-        elif [[ "$BIND_IP" == *"."* ]]; then
-            DYNAMIC_IP_PREF="-4"
+probe_isp_info() {
+    local isp=""
+    isp=$(curl "$@" -s -m 5 ipinfo.io/org 2>/dev/null)
+    if [ -z "$isp" ] || [[ "$isp" == *"error"* ]]; then
+        isp=$(curl "$@" -s -m 5 ip-api.com/line/?fields=isp 2>/dev/null)
+    fi
+    if [ -z "$isp" ] || [[ "$isp" == *"error"* ]]; then
+        if command -v jq >/dev/null 2>&1; then
+            isp=$(curl "$@" -s -m 5 api.ip.sb/geoip | jq -r '.organization' 2>/dev/null)
         fi
     fi
-fi
-
-# 结合协议自适应进行外部 IP 回显探测
-CURRENT_IP=$( (curl $CURL_BIND_OPT $DYNAMIC_IP_PREF -s -m 5 api.ip.sb/ip || curl $CURL_BIND_OPT $DYNAMIC_IP_PREF -s -m 5 ifconfig.me) 2>/dev/null | tr -d '[:space:]' )
-# 强制兜底逻辑：网络完全阻断时回退使用配置文件锚点
-[ -z "$CURRENT_IP" ] && CURRENT_IP="${PUBLIC_IP:-$BIND_IP}"
-
-# 为 IPv6 环境追加方括号安全护甲
-[[ "$CURRENT_IP" == *":"* ]] && [[ "$CURRENT_IP" != *"["* ]] && CURRENT_IP="[${CURRENT_IP}]"
-
-# ----------------------------------------------------------
-# [容灾探针 2] 多级 ISP 情报探测链路
-# ----------------------------------------------------------
-ISP_INFO=""
-
-# 优先级 A: 高吞吐极速纯文本接口
-ISP_INFO=$(curl $CURL_BIND_OPT $DYNAMIC_IP_PREF -s -m 5 ipinfo.io/org 2>/dev/null)
-
-# 优先级 B: 备用纯文本接口
-if [ -z "$ISP_INFO" ] || [[ "$ISP_INFO" == *"error"* ]]; then
-    ISP_INFO=$(curl $CURL_BIND_OPT $DYNAMIC_IP_PREF -s -m 5 ip-api.com/line/?fields=isp 2>/dev/null)
-fi
-
-# 优先级 C: 需构建环境依赖的 JSON 接口
-if [ -z "$ISP_INFO" ] || [[ "$ISP_INFO" == *"error"* ]]; then
-    if command -v jq &> /dev/null; then
-        ISP_INFO=$(curl $CURL_BIND_OPT $DYNAMIC_IP_PREF -s -m 5 api.ip.sb/geoip | jq -r '.organization' 2>/dev/null)
+    isp=$(echo "$isp" | sed -E 's/^AS[0-9]+ //')
+    [ -z "$isp" ] || [ "$isp" == "null" ] && isp="未知 ISP"
+    if [[ "$isp" == *"Cloudflare"* ]]; then
+        printf '%s' "Cloudflare Warp 🛰️"
+    else
+        printf '%s' "${isp} 🏠"
     fi
-fi
+}
 
-# 数据清洗过滤与类型渲染
-ISP_INFO=$(echo "$ISP_INFO" | sed -E 's/^AS[0-9]+ //')
-[ -z "$ISP_INFO" ] || [ "$ISP_INFO" == "null" ] && ISP_INFO="未知 ISP"
+TARGET_LIST=()
+mapfile -t TARGET_LIST < <(net_list_targets)
+TOTAL_TARGETS=${#TARGET_LIST[@]}
 
-if [[ "$ISP_INFO" == *"Cloudflare"* ]]; then
-    IP_TYPE="Cloudflare Warp 🛰️"
+NET_SUMMARY_BLOCK=""
+if [ "$TOTAL_TARGETS" -le 1 ]; then
+    net_build_curl_args "${TARGET_LIST[0]}" "true"
+    CURRENT_IP=$(net_probe_egress_ip "$NET_TARGET_PROTO" "$( [ "$NET_BIND_STATUS" == "ok" ] && echo "$NET_TARGET_BIND_SRC" || echo "auto" )" 5 || true)
+    [ -z "$CURRENT_IP" ] && CURRENT_IP="${NET_TARGET_PUBLIC:-${PUBLIC_IP:-$BIND_IP}}"
+    CURRENT_IP=$(net_wrap_ip "$CURRENT_IP")
+    IP_TYPE=$(probe_isp_info "${NET_CURL_ARGS[@]}")
+    NET_SUMMARY_BLOCK="📡 **出口 IP**: \`${CURRENT_IP}\`
+🛡️ **IP 属性**: ${IP_TYPE}"
 else
-    IP_TYPE="$ISP_INFO 🏠"
+    NET_SUMMARY_BLOCK="📡 **多出口网络态势 (${TOTAL_TARGETS} 个绑定)**:"
+    for spec in "${TARGET_LIST[@]}"; do
+        if ! net_build_curl_args "$spec" "false"; then
+            NET_SUMMARY_BLOCK="${NET_SUMMARY_BLOCK}
+• \`IPv${NET_TARGET_PROTO}\` (\`${NET_TARGET_IFACE}\`): \`${NET_TARGET_PUBLIC}\` | ⚠️ 网卡/IP 离线"
+        else
+            LIVE_IP=$(net_probe_egress_ip "$NET_TARGET_PROTO" "$( [ "$NET_BIND_STATUS" == "ok" ] && echo "$NET_TARGET_BIND_SRC" || echo "auto" )" 4 || true)
+            if [ -n "$LIVE_IP" ]; then
+                LIVE_IP=$(net_wrap_ip "$LIVE_IP")
+                SLOT_ISP=$(probe_isp_info "${NET_CURL_ARGS[@]}")
+                NET_SUMMARY_BLOCK="${NET_SUMMARY_BLOCK}
+• \`IPv${NET_TARGET_PROTO}\` (\`${NET_TARGET_IFACE}\`): \`${LIVE_IP}\` | ${SLOT_ISP}"
+            else
+                NET_SUMMARY_BLOCK="${NET_SUMMARY_BLOCK}
+• \`IPv${NET_TARGET_PROTO}\` (\`${NET_TARGET_IFACE}\`): \`${NET_TARGET_PUBLIC}\` | ⚠️ 路由超时"
+            fi
+        fi
+    done
 fi
 
 # [全视界旗帜引擎] 动态国旗渲染装配
@@ -125,7 +135,10 @@ esac
 # ==========================================================
 # 2. 行为日志萃取与快照分析
 # ==========================================================
-LOG_CONTENT=$(tail -n 1000 "$LOG_FILE" 2>/dev/null)
+LOG_TAIL_LINES=$((1500 * TOTAL_TARGETS))
+[ "$LOG_TAIL_LINES" -lt 1500 ] && LOG_TAIL_LINES=1500
+[ "$LOG_TAIL_LINES" -gt 10000 ] && LOG_TAIL_LINES=10000
+LOG_CONTENT=$(tail -n "$LOG_TAIL_LINES" "$LOG_FILE" 2>/dev/null)
 
 if [ -z "$LOG_CONTENT" ]; then
     read -r -d '' MSG <<EOT
@@ -170,8 +183,7 @@ else
     MSG="📊 **IP-Sentinel 每日简报 (${FLAG} ${REGION_NAME})**
 ----------------------------
 📍 **节点名称**: \`${NODE_ALIAS}\`
-📡 **出口 IP**: \`${CURRENT_IP}\`
-🛡️ **IP 属性**: ${IP_TYPE}"
+${NET_SUMMARY_BLOCK}"
 
     # 统计 Google 纠偏阵列数据
     if [ "$ENABLE_GOOGLE" == "true" ]; then
@@ -197,12 +209,41 @@ else
 ✅ 成功注入: ${T_SUCCESS} | ❌ 访问受阻: ${T_FAILED}"
     fi
 
-    # 追加末次快照
-    MSG="$MSG
+    # 追加末次快照 (多出口按 IP 分列展示，单出口保持原有简洁视图)
+    if [ "$TOTAL_TARGETS" -le 1 ]; then
+        MSG="$MSG
 
 🕒 **最近执行快照:  \`${LAST_MOD:-"System"} \`**
 时间: ${LAST_TIME:-"暂无数据"} (UTC)
 结论: ${LAST_SCORE:-"暂无数据"}"
+    else
+        MSG="$MSG
+
+🕒 **最近执行快照 (各绑定出口明细)**"
+        for spec in "${TARGET_LIST[@]}"; do
+            net_parse_target "$spec"
+            SLOT_LINE=$(printf '%s\n' "$LOG_CONTENT" | awk -v rd="$REPORT_UTC_DATE" -v lbl="[${NET_TARGET_LABEL}]" -v pub="[${NET_TARGET_PUBLIC}]" -v eg="$ENABLE_GOOGLE" -v et="$ENABLE_TRUST" '
+                $5 == "[SCORE]" && substr($0, 2, 10) == rd {
+                    m = $6; gsub(/[\[\] ]/, "", m)
+                    if ((m == "Google" && eg == "true") || (m == "Trust" && et == "true")) {
+                        if (index($0, lbl) > 0 || index($0, pub) > 0) line = $0
+                    }
+                }
+                END { print line }
+            ')
+            if [ -n "$SLOT_LINE" ]; then
+                S_MOD=$(echo "$SLOT_LINE" | awk '{mod=$6; gsub(/[\[\] ]/, "", mod); print mod}')
+                S_TIME=$(echo "$SLOT_LINE" | awk '{ts=$1; sub(/^\[/, "", ts); print ts, $2}')
+                S_SCORE=$(echo "$SLOT_LINE" | sed -E 's/^.*自检结论:[[:space:]]*//')
+                MSG="$MSG
+• \`${NET_TARGET_LABEL}\` [\`${S_MOD}\` ${S_TIME} UTC]
+  ${S_SCORE}"
+            else
+                MSG="$MSG
+• \`${NET_TARGET_LABEL}\`: 暂无今日记录"
+            fi
+        done
+    fi
 
 fi
 

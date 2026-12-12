@@ -6,13 +6,39 @@
 # ==========================================================
 
 MODULE_NAME="Google"
-CONFIG_FILE="/opt/ip_sentinel/config.conf"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_FILE="${CONFIG_FILE:-/opt/ip_sentinel/config.conf}"
+
+# 解析可选单目标参数 (--target "<proto>|<pub>|<src>|<iface>")
+ARG_TARGET_SPEC=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target)
+            ARG_TARGET_SPEC="${2:-}"
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
 
 # --- [环境预载] ---
 if [ -f "$CONFIG_FILE" ]; then
     source "$CONFIG_FILE"
 else
     echo "配置文件丢失！退出执行。"
+    exit 1
+fi
+INSTALL_DIR="${INSTALL_DIR:-/opt/ip_sentinel}"
+
+# 加载统一多 IP / 双栈网络绑定引擎
+if [ -f "${SCRIPT_DIR}/net_bind.sh" ]; then
+    source "${SCRIPT_DIR}/net_bind.sh"
+elif [ -f "${INSTALL_DIR}/core/net_bind.sh" ]; then
+    source "${INSTALL_DIR}/core/net_bind.sh"
+else
+    echo "缺少网络绑定引擎 net_bind.sh！退出执行。"
     exit 1
 fi
 
@@ -37,7 +63,31 @@ if ! type log >/dev/null 2>&1; then
     }
 fi
 
-log "$MODULE_NAME" "START" "========== 唤醒网络模拟器 [区域: $REGION_NAME] =========="
+# --- [多出口自动调度入口] ---
+# 未传入 --target 且绑定了多个出口时，自动受控并发错峰调度每个出口独立会话
+TOTAL_TARGETS=$(net_target_count)
+if [ -z "$ARG_TARGET_SPEC" ] && [ "$TOTAL_TARGETS" -gt 1 ]; then
+    log "$MODULE_NAME" "INFO " "🔀 检测到多出口绑定 (共 ${TOTAL_TARGETS} 个出口，单轮并发上限 ${MAX_PARALLEL_IPS:-4})，启动错峰并发调度..."
+    net_dispatch_self "${BASH_SOURCE[0]}" "${MAX_PARALLEL_IPS:-4}" "${IPS_SCHEDULED:-false}"
+    log "$MODULE_NAME" "INFO " "🔀 本轮多出口 Google 区域纠偏全部调度完成。"
+    exit 0
+fi
+
+ACTIVE_TARGET_SPEC="$ARG_TARGET_SPEC"
+if [ -z "$ACTIVE_TARGET_SPEC" ]; then
+    ACTIVE_TARGET_SPEC=$(net_list_targets | head -n 1)
+fi
+
+ALLOW_FALLBACK="true"
+[ "$TOTAL_TARGETS" -gt 1 ] && ALLOW_FALLBACK="false"
+
+if ! net_build_curl_args "$ACTIVE_TARGET_SPEC" "$ALLOW_FALLBACK"; then
+    log "$MODULE_NAME" "WARN " "[${NET_TARGET_LABEL}] ⚠️ ${NET_BIND_REASON}，跳过本出口。"
+    exit 0
+fi
+
+TARGET_LOG_TAG="${NET_TARGET_LABEL}"
+log "$MODULE_NAME" "START" "[${TARGET_LOG_TAG}] ========== 唤醒网络模拟器 [区域: $REGION_NAME] =========="
 
 # --- [数据装配] ---
 UA_FILE="${INSTALL_DIR}/data/user_agents.txt"
@@ -66,8 +116,8 @@ get_random_coord() {
 }
 
 # --- [身份画像构建] ---
-# [防线提取] 优先捕获固化的公网面孔作为种子
-CURRENT_IP="${PUBLIC_IP:-${BIND_IP:-Unknown}}"
+# [防线提取] 每个绑定出口以自身公网面孔为哈希种子，严格实现多 IP 指纹/Cookie 物理隔离
+CURRENT_IP="${NET_TARGET_PUBLIC:-${PUBLIC_IP:-${BIND_IP:-Unknown}}}"
 
 # -----------------------------------------------------------
 # [指纹固化] 哈希锚定法 (Hash-Seeded Persona)
@@ -117,57 +167,41 @@ SESSION_BASE_LON=$(get_random_coord $BASE_LON 270)
 # 【核心升级】随机决定本次上网深度 (5 - 8 个复合动作，配合高频长效拉伸)
 TOTAL_ACTIONS=$((5 + RANDOM % 4))
 
-log "$MODULE_NAME" "INFO " "当前出网 IP: $CURRENT_IP"
-log "$MODULE_NAME" "INFO " "设备指纹锁定: ${SESSION_UA:0:45}..."
-log "$MODULE_NAME" "INFO " "平台推断: [$UA_PLATFORM] "
-log "$MODULE_NAME" "INFO " "虚拟驻留坐标: $SESSION_BASE_LAT, $SESSION_BASE_LON"
+log "$MODULE_NAME" "INFO " "[${TARGET_LOG_TAG}] 当前出网 IP: $CURRENT_IP (IPv${NET_TARGET_PROTO} | ${NET_BIND_REASON})"
+log "$MODULE_NAME" "INFO " "[${TARGET_LOG_TAG}] 设备指纹锁定: ${SESSION_UA:0:45}..."
+log "$MODULE_NAME" "INFO " "[${TARGET_LOG_TAG}] 平台推断: [$UA_PLATFORM] "
+log "$MODULE_NAME" "INFO " "[${TARGET_LOG_TAG}] 虚拟驻留坐标: $SESSION_BASE_LAT, $SESSION_BASE_LON"
 
 # -----------------------------------------------------------
-# [v4.1.2] Cookie 持久化身份库 (Google 专属物理隔离)
+# [v4.1.2] Cookie 持久化身份库 (Google 专属按出口物理隔离)
 # 构建真实的 Session 连续性，打破“每分钟失忆”的机器人特征
 # -----------------------------------------------------------
 COOKIE_DIR="${INSTALL_DIR}/data/cookies"
 mkdir -p "$COOKIE_DIR"
 
-NODE_HASH=$(echo -n "$CURRENT_IP" | cksum | awk '{print $1}')
+NODE_HASH="${NET_TARGET_HASH}"
 COOKIE_FILE="${COOKIE_DIR}/google_${NODE_HASH}.txt"
 
-# [互斥锁] 防止会话重叠导致的 Cookie 文件读写冲突
+# [互斥锁] 防止同一出口会话重叠导致的 Cookie 文件读写冲突 (不同出口独立互不阻塞)
 LOCK_FILE="${COOKIE_FILE}.lock"
 exec 200>"$LOCK_FILE"
 flock -n 200 || {
-    log "$MODULE_NAME" "WARN " "检测到已有 Google 会话运行，跳过本轮。"
+    log "$MODULE_NAME" "WARN " "[${TARGET_LOG_TAG}] 检测到该出口已有 Google 会话运行，跳过本轮。"
     exit 0
 }
 
 # [v4.1.2 磁盘防御] 定期清理超过 14 天的废弃 Cookie，防止长期挂机导致 I/O 拥堵
 find "$COOKIE_DIR" -type f -name "google_*.txt" -mtime +14 -delete 2>/dev/null || true
 
-log "$MODULE_NAME" "INFO " "Cookie 身份库已挂载: ${COOKIE_FILE}"
+log "$MODULE_NAME" "INFO " "[${TARGET_LOG_TAG}] Cookie 身份库已挂载: ${COOKIE_FILE}"
 
 # -----------------------------------------------------------
-# [网络栈探底] 协议自适应与出站死锁
+# [网络栈探底] 统一引擎构建的协议自适应与出站绑定参数
 # -----------------------------------------------------------
-CURL_BIND_ARGS=()
-DYNAMIC_IP_PREF="-${IP_PREF:-4}"
-
-if [[ -n "$BIND_IP" && "$BIND_IP" =~ ^[0-9a-fA-F:\.]+$ ]]; then
-    # [防线校验] 探测物理网卡存活状态，防 IP 漂移引发通信雪崩
-    RAW_BIND_IP=$(echo "$BIND_IP" | tr -d '[]')
-    # [v4.1.5 修复] 使用 -Fq 替代 -qw，防止 IPv6 冒号被误认为单词边界导致网卡死锁失效
-    if ! ip addr show 2>/dev/null | grep -Fq "$RAW_BIND_IP"; then
-    log "$MODULE_NAME" "WARN " "检测到配置的出口 IP ($RAW_BIND_IP) 已丢失，自动降级为系统默认路由出网！"
-    CURL_BIND_ARGS=()
-    else
-        CURL_BIND_ARGS=(--interface "$BIND_IP")
-        if [[ "$BIND_IP" == *":"* ]]; then
-            DYNAMIC_IP_PREF="-6"
-            log "$MODULE_NAME" "INFO " "底层路由锁定: 绑定 IPv6 出口及协议 ($BIND_IP)"
-        elif [[ "$BIND_IP" == *"."* ]]; then
-            DYNAMIC_IP_PREF="-4"
-            log "$MODULE_NAME" "INFO " "底层路由锁定: 绑定 IPv4 出口及协议 ($BIND_IP)"
-        fi
-    fi
+if [ "$NET_BIND_STATUS" == "fallback" ]; then
+    log "$MODULE_NAME" "WARN " "[${TARGET_LOG_TAG}] ${NET_BIND_REASON}"
+else
+    log "$MODULE_NAME" "INFO " "[${TARGET_LOG_TAG}] 底层路由锁定: ${NET_BIND_REASON}"
 fi
 
 # [v4.1.5 修复] 业务域 Referer 隔离池初始化
@@ -258,10 +292,10 @@ for ((i=1; i<=TOTAL_ACTIONS; i++)); do
 
     # [v4.1.3 & v4.1.5 修复] 统一执行 curl，70% 概率携带同业务域 Referer
     if [ -n "$CTX_REF" ] && [ $((RANDOM % 100)) -lt 70 ]; then
-        CODE=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 15 -s -L -o /dev/null -w "%{http_code}" \
+        CODE=$(curl "${NET_CURL_ARGS[@]}" -m 15 -s -L -o /dev/null -w "%{http_code}" \
              -b "$COOKIE_FILE" -c "$COOKIE_FILE" -A "$SESSION_UA" -H "Referer: $CTX_REF" "$TARGET_URL")
     else
-        CODE=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 15 -s -L -o /dev/null -w "%{http_code}" \
+        CODE=$(curl "${NET_CURL_ARGS[@]}" -m 15 -s -L -o /dev/null -w "%{http_code}" \
              -b "$COOKIE_FILE" -c "$COOKIE_FILE" -A "$SESSION_UA" "$TARGET_URL")
     fi
     CURL_EXIT=$?
@@ -276,7 +310,7 @@ for ((i=1; i<=TOTAL_ACTIONS; i++)); do
             56) CODE="ERR_RESET" ;;
             *)  CODE="ERR_${CURL_EXIT}" ;;
         esac
-        log "$MODULE_NAME" "WARN " "动作[$i/$TOTAL_ACTIONS]异常 | 底层错误: $CODE | 抖动坐标: $ACTION_LAT, $ACTION_LON"
+        log "$MODULE_NAME" "WARN " "[${TARGET_LOG_TAG}] 动作[$i/$TOTAL_ACTIONS]异常 | 底层错误: $CODE | 抖动坐标: $ACTION_LAT, $ACTION_LON"
         
         # [v4.1.5] 请求失败，清空当前业务链的 Referer
         case "$ACTION_LOG" in
@@ -286,7 +320,7 @@ for ((i=1; i<=TOTAL_ACTIONS; i++)); do
             "EcoRoam"*) REF_ECO="" ;;
         esac
     else
-        log "$MODULE_NAME" "EXEC " "动作[$i/$TOTAL_ACTIONS]完成 | HTTP状态: $CODE | 抖动坐标: $ACTION_LAT, $ACTION_LON"
+        log "$MODULE_NAME" "EXEC " "[${TARGET_LOG_TAG}] 动作[$i/$TOTAL_ACTIONS]完成 | HTTP状态: $CODE | 抖动坐标: $ACTION_LAT, $ACTION_LON"
         
         # [v4.1.5] 请求成功，记录当前 URL 作为同业务下一次跳转的 Referer (2xx 或 3xx 视为有效)
         if [[ "$CODE" =~ ^[23] ]]; then
@@ -304,7 +338,7 @@ for ((i=1; i<=TOTAL_ACTIONS; i++)); do
     if [ $i -lt $TOTAL_ACTIONS ]; then
         # 【时间收敛修复】休眠控制在 45-75 秒，防止跨周期重叠导致进程被强杀
         SLEEP_TIME=$((45 + RANDOM % 31))
-        log "$MODULE_NAME" "WAIT " "阅读当前页面内容，模拟停留 $SLEEP_TIME 秒..."
+        log "$MODULE_NAME" "WAIT " "[${TARGET_LOG_TAG}] 阅读当前页面内容，模拟停留 $SLEEP_TIME 秒..."
         sleep "$SLEEP_TIME"
     fi
 done
@@ -312,11 +346,11 @@ done
 # -----------------------------------------------------------
 # [态势感知] 三核探测雷达 (跳转 / Premium / Music)
 # -----------------------------------------------------------
-log "$MODULE_NAME" "INFO " "启动三核交叉验证 (URL跳转 + YT Premium + YT Music) 穿透获取 GeoIP..."
+log "$MODULE_NAME" "INFO " "[${TARGET_LOG_TAG}] 启动三核交叉验证 (URL跳转 + YT Premium + YT Music) 穿透获取 GeoIP..."
 
 # 核心 1: 传统 URL 跳转探测 (请求 www 才能触发准确跳转)
 # [v4.1.2] 追加持久化 Cookie
-JUMP_HDR=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 10 -sI -b "$COOKIE_FILE" -c "$COOKIE_FILE" "http://www.google.com/")
+JUMP_HDR=$(curl "${NET_CURL_ARGS[@]}" -m 10 -sI -b "$COOKIE_FILE" -c "$COOKIE_FILE" "http://www.google.com/")
 JUMP_LOC=$(echo "$JUMP_HDR" | grep -i "^location:" | tr -d '\r\n')
 JUMP_GL=""
 
@@ -372,7 +406,7 @@ extract_yt_gl() {
 
 # 核心 2: YouTube Premium 区域锁嗅探
 YT_PR_GL=""
-YT_PR_HTML=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 12 -s -L -A "$PROBE_UA" "https://www.youtube.com/premium")
+YT_PR_HTML=$(curl "${NET_CURL_ARGS[@]}" -m 12 -s -L -A "$PROBE_UA" "https://www.youtube.com/premium")
 if [[ "$YT_PR_HTML" == *"www.google.cn"* ]]; then
     YT_PR_GL="CN"
 else
@@ -381,7 +415,7 @@ fi
 
 # 核心 3: YouTube Music 区域锁嗅探
 YT_MU_GL=""
-YT_MU_HTML=$(curl "${CURL_BIND_ARGS[@]}" "$DYNAMIC_IP_PREF" -m 12 -s -L -A "$PROBE_UA" "https://music.youtube.com/")
+YT_MU_HTML=$(curl "${NET_CURL_ARGS[@]}" -m 12 -s -L -A "$PROBE_UA" "https://music.youtube.com/")
 if [[ "$YT_MU_HTML" == *"www.google.cn"* ]]; then
     YT_MU_GL="CN"
 else
@@ -426,5 +460,5 @@ else
     fi
 fi
 
-log "$MODULE_NAME" "SCORE" "自检结论: $STATUS"
-log "$MODULE_NAME" "END  " "========== 会话结束，释放进程 =========="
+log "$MODULE_NAME" "SCORE" "[${TARGET_LOG_TAG}] 自检结论: $STATUS"
+log "$MODULE_NAME" "END  " "[${TARGET_LOG_TAG}] ========== 会话结束，释放进程 =========="
