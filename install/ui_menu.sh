@@ -25,9 +25,15 @@ do_handle_menu() {
         echo "  1) 🚀 部署边缘节点 (进入全球节点配置)"
         echo "  2) 🗑️ 一键卸载 IP-Sentinel"
         echo "  3) 📡 重新发送注册指令"
-        read -p "请输入选择 [1-3] (默认1): " ACTION_CHOICE
+        echo "  4) 🔧 重新配置网络绑定 IP (多IP / IPv4+IPv6双栈，保留其余配置)"
+        read -p "请输入选择 [1-4] (默认1): " ACTION_CHOICE
 
         ACTION_CHOICE=${ACTION_CHOICE:-1}
+
+        if [ "$ACTION_CHOICE" == "4" ]; then
+            do_reconfig_network
+            exit 0
+        fi
 
         if [ "$ACTION_CHOICE" == "2" ]; then
             echo -e "\n⏳ 正在拉取卸载程序..."
@@ -92,18 +98,22 @@ do_handle_menu() {
                 RAW_CUR_V6=""
             fi
 
-            # 组装新的通讯弹匣
+            # 组装新的通讯弹匣 (优先保留所有已配置的多 IP 绑定公网地址)
             NEW_COMM_IP=""
-            if [ -n "$RAW_CUR_V4" ]; then
-                NEW_COMM_IP="$RAW_CUR_V4"
-            fi
-            if [ -n "$RAW_CUR_V6" ]; then
-                SAFE_CUR_V6="${RAW_CUR_V6}"
-                [[ "$SAFE_CUR_V6" != *"["* ]] && SAFE_CUR_V6="[${SAFE_CUR_V6}]"
-                if [ -z "$NEW_COMM_IP" ]; then
-                    NEW_COMM_IP="$SAFE_CUR_V6"
-                else
-                    NEW_COMM_IP="${NEW_COMM_IP}_${SAFE_CUR_V6}"
+            if [ -n "${BIND_TARGETS:-}" ] && type _ne_build_comm_ip >/dev/null 2>&1; then
+                NEW_COMM_IP=$(_ne_build_comm_ip "$BIND_TARGETS" "$RAW_CUR_V4" "$RAW_CUR_V6")
+            else
+                if [ -n "$RAW_CUR_V4" ]; then
+                    NEW_COMM_IP="$RAW_CUR_V4"
+                fi
+                if [ -n "$RAW_CUR_V6" ]; then
+                    SAFE_CUR_V6="${RAW_CUR_V6}"
+                    [[ "$SAFE_CUR_V6" != *"["* ]] && SAFE_CUR_V6="[${SAFE_CUR_V6}]"
+                    if [ -z "$NEW_COMM_IP" ]; then
+                        NEW_COMM_IP="$SAFE_CUR_V6"
+                    else
+                        NEW_COMM_IP="${NEW_COMM_IP}_${SAFE_CUR_V6}"
+                    fi
                 fi
             fi
 

@@ -5,8 +5,9 @@
 # 核心功能: 主控调度枢纽，管理防并发锁与 Feature Flag 概率轮盘
 # ==========================================================
 
-INSTALL_DIR="/opt/ip_sentinel"
-CONFIG_FILE="${INSTALL_DIR}/config.conf"
+INSTALL_DIR="${INSTALL_DIR:-/opt/ip_sentinel}"
+CONFIG_FILE="${CONFIG_FILE:-${INSTALL_DIR}/config.conf}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # --- [基础环境构建] ---
 if [ ! -f "$CONFIG_FILE" ]; then
@@ -92,9 +93,14 @@ fi
 # 安全执行与资源剥离
 # ----------------------------------------------------------
 if [ -n "$TARGET_MOD" ] && [ -x "${INSTALL_DIR}/core/${TARGET_MOD}" ]; then
-    log "SYSTEM" "INFO" "命中触发条件，加载并执行子模块: ${MOD_NAME}"
+    TARGET_COUNT=1
+    if [ -f "${SCRIPT_DIR}/net_bind.sh" ]; then
+        source "${SCRIPT_DIR}/net_bind.sh"
+        TARGET_COUNT=$(net_target_count)
+    fi
+    log "SYSTEM" "INFO" "命中触发条件，加载并执行子模块: ${MOD_NAME} (绑定出口数: ${TARGET_COUNT})"
     # [进程隔离与降耗] 赋予最低 CPU 优先级，并强制剥离排他锁的继承权，防止子进程假死拖垮全局
-    nice -n 19 bash "${INSTALL_DIR}/core/${TARGET_MOD}" 200>&-
+    IPS_SCHEDULED="true" nice -n 19 bash "${INSTALL_DIR}/core/${TARGET_MOD}" 200>&-
 else
     log "SYSTEM" "ERROR" "配置了模块 ${MOD_NAME}，但未找到对应的可执行脚本: ${TARGET_MOD}"
 fi
