@@ -61,10 +61,13 @@ do_deploy_core() {
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/mod_google.sh" -o "${TMP_CORE}/mod_google.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/mod_trust.sh" -o "${TMP_CORE}/mod_trust.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/mod_quality.sh" -o "${TMP_CORE}/mod_quality.sh"
+    curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/ipquality_verify.sh" -o "${TMP_CORE}/ipquality_verify.sh"
 
     # 🛡️ 终极自检墙：一旦任意文件缺失或长度为零，直接熔断放弃覆写，确保宿主不宕机
     if [ ! -s "${TMP_CORE}/runner.sh" ] || [ ! -s "${TMP_CORE}/agent_daemon.sh" ] || \
-       [ ! -s "${TMP_CORE}/tg_report.sh" ] || [ ! -s "${TMP_CORE}/extract_report_stats.sh" ]; then
+       [ ! -s "${TMP_CORE}/tg_report.sh" ] || [ ! -s "${TMP_CORE}/extract_report_stats.sh" ] || \
+       [ ! -s "${TMP_CORE}/mod_quality.sh" ] || [ ! -s "${TMP_CORE}/updater.sh" ] || \
+       [ ! -s "${TMP_CORE}/ipquality_verify.sh" ]; then
         echo -e "\033[31m❌ 致命错误：核心代码拉取失败！网络阻断或 GitHub Raw 异常。\033[0m"
         echo "🛡️ 防砖机制触发：已中止覆盖，旧版哨兵引擎仍安全存活中。"
         rm -rf "$TMP_CORE"
