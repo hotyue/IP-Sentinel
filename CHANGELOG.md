@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### 🔒 Security
+- 限制 Master Telegram 管理命令与按钮回调仅在私聊中处理，避免群聊控制。
+- 移除会记录 Bot Token、消息内容或响应正文的调试日志；旧版本已写入的日志需在升级后另行检查并清理。
+- IPQuality 探针改为固定上游提交并校验 SHA-256；下载或校验失败时不运行新文件、不覆盖旧探针。此项仅覆盖 IPQuality 探针，不代表其他 OTA 下载源已固定。
+
 ## [v4.3.4] - 2026-08-26
 
 ### ✨ Features

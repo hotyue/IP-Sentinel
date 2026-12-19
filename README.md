@@ -71,6 +71,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/hotyue/IP-Sentinel/main/
 ```
 - 激活节点：安装完成后，您的手机会收到一条 #REGISTER# 注册暗号，将其转发给您自己的机器人即可完成编队入库。
 
+> 🔒 **Telegram 管理安全**：Master 只处理来自私聊的管理命令和按钮回调；请勿将管理机器人加入群聊。升级前若曾使用「全舰队切换 Bot 凭证」，旧版本可能已把凭证写入 `/tmp/reconfig_debug.log`。请轮换旧 Bot Token 并检查、删除该日志；升级代码不会清理旧实例上的日志文件。
+
 ### 🔸 模式 B：官方公共模式 (最简体验)
 适合不想折腾、只想快速体验养护效果的新兵。
 
