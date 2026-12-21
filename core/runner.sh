@@ -97,6 +97,9 @@ if [ -n "$TARGET_MOD" ] && [ -x "${INSTALL_DIR}/core/${TARGET_MOD}" ]; then
     if [ -f "${SCRIPT_DIR}/net_bind.sh" ]; then
         source "${SCRIPT_DIR}/net_bind.sh"
         TARGET_COUNT=$(net_target_count)
+    else
+        # [PR#123 加固] net_bind.sh 缺失时降级为单目标模式并告警，避免静默丢失多出口能力
+        log "SYSTEM" "WARN" "未检测到 net_bind.sh，降级为单目标模式运行（建议执行 install.sh 选项[1]补齐核心脚本）"
     fi
     log "SYSTEM" "INFO" "命中触发条件，加载并执行子模块: ${MOD_NAME} (绑定出口数: ${TARGET_COUNT})"
     # [进程隔离与降耗] 赋予最低 CPU 优先级，并强制剥离排他锁的继承权，防止子进程假死拖垮全局
