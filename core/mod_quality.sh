@@ -1,42 +1,28 @@
 #!/bin/bash
 # ==========================================================
 # IP-Sentinel: 深海声呐 (IP 质量全维异步检测模块)
-# 核心功能: 动态路由寻路、第三方 API 容灾获取、流媒体解锁链路剖析
+# 核心功能: 多出口/双栈精准路由、第三方 API 容灾获取、流媒体解锁链路剖析
 # ==========================================================
 
-source /opt/ip_sentinel/config.conf
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_FILE="${CONFIG_FILE:-/opt/ip_sentinel/config.conf}"
+[ ! -f "$CONFIG_FILE" ] && exit 1
+source "$CONFIG_FILE"
+INSTALL_DIR="${INSTALL_DIR:-/opt/ip_sentinel}"
 
-# ==========================================================
-# 1. 动态网络锚定与协议自适应
-# 专为多 IP 站群与 NAT 架构设计，确保探针流量精准路由
-# ==========================================================
-DYNAMIC_IP_PREF="${IP_PREF:-4}"
-PROBE_ARGS=("-y" "-j" "-f") # 默认注入: 自动确认、JSON格式、明文无掩码IP
-
-# [强壮正则] 支持 V4, V6 以及带有 [] 护甲的 V6 寻址
-if [[ -n "$BIND_IP" && "$BIND_IP" =~ ^[0-9a-fA-F:\[\]\.]+$ ]]; then
-    RAW_BIND_IP=$(echo "$BIND_IP" | tr -d '[]')
-    # 严格探测物理网卡/虚拟 IP 存活状态，防止 IP 漂移导致探针彻底报错
-    if ip addr show 2>/dev/null | grep -qw "$RAW_BIND_IP"; then
-        # 挂载原生出网网卡
-        PROBE_ARGS+=("-i" "$RAW_BIND_IP")
-        
-        # 智能识别 V4 / V6，强制覆盖系统默认的 IP_PREF
-        if [[ "$RAW_BIND_IP" == *":"* ]]; then
-            DYNAMIC_IP_PREF="6"
-        elif [[ "$RAW_BIND_IP" == *"."* ]]; then
-            DYNAMIC_IP_PREF="4"
-        fi
-    fi
+if [ -f "${SCRIPT_DIR}/net_bind.sh" ]; then
+    source "${SCRIPT_DIR}/net_bind.sh"
+elif [ -f "${INSTALL_DIR}/core/net_bind.sh" ]; then
+    source "${INSTALL_DIR}/core/net_bind.sh"
+else
+    echo "缺少网络绑定引擎 net_bind.sh！退出执行。"
+    exit 1
 fi
 
-# 补齐协议版本参数 (-4 或 -6)
-PROBE_ARGS+=("-${DYNAMIC_IP_PREF}")
-
 # ----------------------------------------------------------
-# 2. 智能拉取引擎 (防 RCE 与 文件防伪校验)
+# 1. 智能拉取探针引擎 (防 RCE 与文件防伪校验，多出口共享一次下载)
 # ----------------------------------------------------------
-PROBE_SCRIPT="/opt/ip_sentinel/core/ip_probe.sh"
+PROBE_SCRIPT="${INSTALL_DIR}/core/ip_probe.sh"
 
 # [完整性校验] 验证本地残留脚本是否损坏 (防止因被墙或拦截导致本地缓存了无效的 HTML 报错页)
 if [ -f "$PROBE_SCRIPT" ] && ! grep -q "xykt" "$PROBE_SCRIPT" 2>/dev/null; then
@@ -46,7 +32,7 @@ fi
 if [ ! -s "$PROBE_SCRIPT" ]; then
     # [首选防线] 严格遵守从官方主干拉取，捍卫纯净底线
     curl -sL -m 10 "https://raw.githubusercontent.com/xykt/IPQuality/main/ip.sh" -o "$PROBE_SCRIPT" 2>/dev/null
-    
+
     # [文件防伪校验] 剔除因解析失效返回的污染文本，并降级至双栈 CDN 节点兜底
     if ! grep -q "xykt" "$PROBE_SCRIPT" 2>/dev/null; then
         rm -f "$PROBE_SCRIPT" 2>/dev/null
@@ -55,17 +41,15 @@ if [ ! -s "$PROBE_SCRIPT" ]; then
     chmod +x "$PROBE_SCRIPT" 2>/dev/null
 fi
 
-# ==========================================================
-# 3. 极速预检与容灾打靶系统
-# ==========================================
-
-# 封装链路预检函数 (4秒极速探路，拒绝死等阻塞)
+# ----------------------------------------------------------
+# 2. 极速预检与辅助解析函数
+# ----------------------------------------------------------
 preflight_check() {
     local curl_args=("-s" "-m" "4")
-    # 提取网卡和协议约束
+    local i next
     for ((i=1; i<=$#; i++)); do
         if [[ "${!i}" == "-i" ]]; then
-            local next=$((i+1))
+            next=$((i + 1))
             curl_args+=("--interface" "${!next}")
         elif [[ "${!i}" == "-4" ]]; then
             curl_args+=("-4")
@@ -73,138 +57,168 @@ preflight_check() {
             curl_args+=("-6")
         fi
     done
-    # 验证该路由设置是否能成功连通外部网络
     curl "${curl_args[@]}" "https://www.cloudflare.com/cdn-cgi/trace" >/dev/null 2>&1
     return $?
 }
 
-# [寻路雷达] 阶梯式探测，保证在极端环境下的探针连通性
-FINAL_ARGS=()
-if preflight_check "${PROBE_ARGS[@]}"; then
-    # 阶梯 0: 原定参数 (带 BIND_IP 和协议) 通畅
-    FINAL_ARGS=("${PROBE_ARGS[@]}")
-else
-    # 阶梯 1: 剥离物理网卡限制，只保留协议限制
-    FALLBACK_ARGS=("-y" "-j" "-${DYNAMIC_IP_PREF}")
-    if preflight_check "${FALLBACK_ARGS[@]}"; then
-        FINAL_ARGS=("${FALLBACK_ARGS[@]}")
-    else
-        # 阶梯 2: 终极裸跑 (不限网卡，不限协议)
-        FINAL_ARGS=("-y" "-j")
-    fi
-fi
-
-# ==========================================================
-# 4. 终极实弹打靶与情报萃取
-# ==========================================================
-
-# 确保连通性后执行探测，放宽超时阈值以给予第三方 API 充足响应时间
-RAW_OUTPUT=$(timeout 300 bash "$PROBE_SCRIPT" "${FINAL_ARGS[@]}" 2>/dev/null)
-JSON_DATA="{${RAW_OUTPUT#*\{}"
-ESC=$(printf '\033')
-JSON_DATA=$(printf "%s" "$JSON_DATA" | sed -e "s/${ESC}\[[0-9;]*[a-zA-Z]//g" -e "s/${ESC}[0-9;]*[a-zA-Z]//g" -e "s/x1b\\[[0-9;]*[a-zA-Z]//g" -e "s/x1b[0-9;]*[a-zA-Z]//g")
-IP_ADDR=$(echo "$JSON_DATA" | jq -r '.Head.IP // empty' 2>/dev/null)
-
-if [ -z "$IP_ADDR" ]; then
-    curl -s -X POST "${TG_API_URL}" \
-        -d "chat_id=${CHAT_ID}" \
-        -d "parse_mode=Markdown" \
-        -d "text=❌ *深海声呐探测失败*
-📍 节点：\`${NODE_ALIAS}\`
-🌐 锁定IP：\`${PUBLIC_IP}\`
-⚠️ *未收到有效回波。检测源超时或数据解析受阻。*" >/dev/null
-    exit 1
-fi
-
-ASN=$(echo "$JSON_DATA" | jq -r '.Info.ASN // "Unknown"' 2>/dev/null)
-ORG=$(echo "$JSON_DATA" | jq -r '.Info.Organization // "Unknown"' 2>/dev/null)
-CITY=$(echo "$JSON_DATA" | jq -r '.Info.City.Name // "Unknown"' 2>/dev/null)
-COUNTRY=$(echo "$JSON_DATA" | jq -r '.Info.Region.Name // "Unknown"' 2>/dev/null)
-IP_TYPE=$(echo "$JSON_DATA" | jq -r '.Info.Type // "未知属性"' 2>/dev/null)
-USAGE_TYPE=$(echo "$JSON_DATA" | jq -r '.Type.Usage.IPinfo // "未知场景"' 2>/dev/null)
-
-# ----------------------------------------------------------
-# 深度欺诈与信用评估 (各大权威库联查)
-# ----------------------------------------------------------
-SCAM_SCORE=$(echo "$JSON_DATA" | jq -r '.Score.SCAMALYTICS // "0"' 2>/dev/null)
-ABUSE_SCORE=$(echo "$JSON_DATA" | jq -r '.Score.AbuseIPDB // "0"' 2>/dev/null)
-IPQS_SCORE=$(echo "$JSON_DATA" | jq -r '.Score.IPQS // "0"' 2>/dev/null)
-IP2L_SCORE=$(echo "$JSON_DATA" | jq -r '.Score.IP2LOCATION // "0"' 2>/dev/null)
-FRAUD_RISK=$(echo "$JSON_DATA" | jq -r '.Score.ipapi // "0%"' 2>/dev/null)
-
-# [数据清洗] 过滤 API 阻断带来的空值，确保面板展示整洁
-[ "$SCAM_SCORE" == "null" ] || [ -z "$SCAM_SCORE" ] && SCAM_SCORE="N/A"
-[ "$ABUSE_SCORE" == "null" ] || [ -z "$ABUSE_SCORE" ] && ABUSE_SCORE="N/A"
-[ "$IPQS_SCORE" == "null" ] || [ -z "$IPQS_SCORE" ] && IPQS_SCORE="N/A"
-[ "$IP2L_SCORE" == "null" ] || [ -z "$IP2L_SCORE" ] && IP2L_SCORE="N/A"
-[ "$FRAUD_RISK" == "null" ] || [ -z "$FRAUD_RISK" ] && FRAUD_RISK="N/A"
-
-# [代理特征嗅探] 识别商业 VPN 或代理痕迹
-IS_PROXY="🟢 干净"
-if echo "$JSON_DATA" | jq -e '.Factor.Proxy | to_entries | any(.value == true)' >/dev/null 2>&1 || \
-   echo "$JSON_DATA" | jq -e '.Factor.VPN | to_entries | any(.value == true)' >/dev/null 2>&1; then
-    IS_PROXY="🟡 疑似代理/VPN"
-fi
-
-# ----------------------------------------------------------
-# 提取流媒体与 AI 解锁指标
-# ----------------------------------------------------------
 parse_media() {
-    local status=$(echo "$JSON_DATA" | jq -r ".Media.$1.Status // \"未知\"" 2>/dev/null)
-    local reg=$(echo "$JSON_DATA" | jq -r ".Media.$1.Region // \"\"" 2>/dev/null)
-    local type=$(echo "$JSON_DATA" | jq -r ".Media.$1.Type // \"\"" 2>/dev/null)
-    
+    local json_data="$1"
+    local svc="$2"
+    local status reg type
+    status=$(echo "$json_data" | jq -r ".Media.${svc}.Status // \"未知\"" 2>/dev/null)
+    reg=$(echo "$json_data" | jq -r ".Media.${svc}.Region // \"\"" 2>/dev/null)
+    type=$(echo "$json_data" | jq -r ".Media.${svc}.Type // \"\"" 2>/dev/null)
+
     if [[ "$status" == *"解锁"* ]]; then
         echo "🟢 ${reg} (${type})"
     elif [[ "$status" == *"仅"* ]] || [[ "$status" == *"机房"* ]] || [[ "$status" == *"待支持"* ]]; then
-        # 捕捉 Netflix "仅自制"、ChatGPT "仅网页"、TikTok "机房" 等半残缺状态
         echo "🟡 ${status} ${reg}"
     elif [[ "$status" == *"屏蔽"* ]] || [[ "$status" == *"失败"* ]] || [[ "$status" == *"中国"* ]] || [[ "$status" == *"禁"* ]]; then
-        # 捕捉高危风控状态
         echo "🔴 ${status}"
     else
         echo "⚪ ${status}"
     fi
 }
 
-NF_STAT=$(parse_media "Netflix")
-YT_STAT=$(parse_media "Youtube")
-DP_STAT=$(parse_media "DisneyPlus")
-TK_STAT=$(parse_media "TikTok")
-GPT_STAT=$(parse_media "ChatGPT")
-APV_STAT=$(parse_media "AmazonPrimeVideo")
-
-# 提取原生 JSON 原始状态用于底层隐写回传
-RAW_NF_STAT=$(echo "$JSON_DATA" | jq -r '.Media.Netflix.Status // "Unknown"' 2>/dev/null)
-RAW_YT_REG=$(echo "$JSON_DATA" | jq -r '.Media.Youtube.Region // ""' 2>/dev/null)
-RAW_YT_STAT=$(echo "$JSON_DATA" | jq -r '.Media.Youtube.Status // "Unknown"' 2>/dev/null)
+send_quality_error() {
+    local slot_title="$1"
+    local target_ip_disp="$2"
+    local reason="$3"
+    curl -s -X POST "${TG_API_URL}" \
+        -d "chat_id=${CHAT_ID}" \
+        -d "parse_mode=Markdown" \
+        -d "text=❌ *深海声呐探测失败*
+📍 节点：\`${slot_title}\`
+🌐 锁定IP：\`${target_ip_disp}\`
+⚠️ *${reason}*" >/dev/null
+}
 
 # ----------------------------------------------------------
-# 邮局连通性与黑名单污染度
+# 3. 单出口实弹打靶与情报萃取
 # ----------------------------------------------------------
-PORT25=$(echo "$JSON_DATA" | jq -r '.Mail.Port25 // "false"' 2>/dev/null)
-[ "$PORT25" == "true" ] && P25_TEXT="✅ 畅通" || P25_TEXT="❌ 封堵"
-DNS_BLACK=$(echo "$JSON_DATA" | jq -r '.Mail.DNSBlacklist.Blacklisted // "0"' 2>/dev/null)
-DNS_MARK=$(echo "$JSON_DATA" | jq -r '.Mail.DNSBlacklist.Marked // "0"' 2>/dev/null)
+run_quality_for_target() {
+    local spec="$1"
+    local idx="$2"
+    local total="$3"
 
-# [送中逻辑判定] 基于核心指标一票否决
-WARNING_MSG=""
-if [[ "$RAW_YT_REG" == "CN" ]] || [[ "$RAW_YT_STAT" == *"中国"* ]]; then
-    # 采用 Bash 扩展转义，避免直接打印字面换行符
-    WARNING_MSG=$'\n🚨 **[高危] 该节点已被 Google 判定为中国大陆 (送中)！**\n'
-fi
+    local allow_fallback="true"
+    [ "$total" -gt 1 ] && allow_fallback="false"
 
-# ==========================================================
-# 5. 组装情报级 Markdown 战报与回调构造
-# ==========================================================
-LOCAL_VER="${AGENT_VERSION:-未知}"
-CURRENT_TIME=$(date -u "+%Y-%m-%d %H:%M:%S UTC")
+    local slot_title="${NODE_ALIAS:-${NODE_NAME:-Unknown}}"
+    net_parse_target "$spec"
+    if [ "$total" -gt 1 ]; then
+        slot_title="${slot_title} [IPv${NET_TARGET_PROTO} ${idx}/${total} | ${NET_TARGET_IFACE}]"
+    fi
 
-# 强制使用中枢下发的真实 IP 拼接，以防探针星号掩码导致直达链接失效
-LINK_IP=$(echo "$PUBLIC_IP" | tr -d '[]')
+    if ! net_build_curl_args "$spec" "$allow_fallback"; then
+        send_quality_error "$slot_title" "${NET_TARGET_PUBLIC}" "${NET_BIND_REASON}"
+        return 1
+    fi
 
-REPORT="🎯 *IP-Sentinel 深海声呐报告*
-📍 节点：\`${NODE_ALIAS}\`
+    local PROBE_ARGS=("-y" "-j" "-f")
+    if [ "$NET_BIND_STATUS" == "ok" ]; then
+        if [[ "$NET_TARGET_BIND_SRC" == dev:* ]]; then
+            PROBE_ARGS+=("-i" "${NET_TARGET_BIND_SRC#dev:}")
+        elif [ -n "$NET_TARGET_BIND_SRC" ] && [ "$NET_TARGET_BIND_SRC" != "auto" ]; then
+            PROBE_ARGS+=("-i" "$NET_TARGET_BIND_SRC")
+        fi
+    fi
+    PROBE_ARGS+=("-${NET_TARGET_PROTO}")
+
+    # [寻路雷达] 单出口沿用三级阶梯容灾；多出口严格锁定协议/绑定源，避免跨 IP 误报
+    local FINAL_ARGS=()
+    if preflight_check "${PROBE_ARGS[@]}"; then
+        FINAL_ARGS=("${PROBE_ARGS[@]}")
+    elif [ "$total" -eq 1 ]; then
+        local FALLBACK_ARGS=("-y" "-j" "-f" "-${NET_TARGET_PROTO}")
+        if preflight_check "${FALLBACK_ARGS[@]}"; then
+            FINAL_ARGS=("${FALLBACK_ARGS[@]}")
+        else
+            FINAL_ARGS=("-y" "-j" "-f")
+        fi
+    else
+        send_quality_error "$slot_title" "${NET_TARGET_PUBLIC}" "该绑定出口链路预检超时 (IPv${NET_TARGET_PROTO} / ${NET_TARGET_BIND_SRC})，为避免串测其他 IP 已跳过本次探测。"
+        return 1
+    fi
+
+    local RAW_OUTPUT JSON_DATA ESC IP_ADDR
+    RAW_OUTPUT=$(timeout 300 bash "$PROBE_SCRIPT" "${FINAL_ARGS[@]}" 2>/dev/null)
+    JSON_DATA="{${RAW_OUTPUT#*\{}"
+    ESC=$(printf '\033')
+    JSON_DATA=$(printf "%s" "$JSON_DATA" | sed -e "s/${ESC}\[[0-9;]*[a-zA-Z]//g" -e "s/${ESC}[0-9;]*[a-zA-Z]//g" -e "s/x1b\\[[0-9;]*[a-zA-Z]//g" -e "s/x1b[0-9;]*[a-zA-Z]//g")
+    IP_ADDR=$(echo "$JSON_DATA" | jq -r '.Head.IP // empty' 2>/dev/null)
+
+    if [ -z "$IP_ADDR" ]; then
+        send_quality_error "$slot_title" "${NET_TARGET_PUBLIC}" "未收到有效回波。检测源超时或数据解析受阻。"
+        return 1
+    fi
+
+    local ASN ORG CITY COUNTRY IP_TYPE USAGE_TYPE
+    ASN=$(echo "$JSON_DATA" | jq -r '.Info.ASN // "Unknown"' 2>/dev/null)
+    ORG=$(echo "$JSON_DATA" | jq -r '.Info.Organization // "Unknown"' 2>/dev/null)
+    CITY=$(echo "$JSON_DATA" | jq -r '.Info.City.Name // "Unknown"' 2>/dev/null)
+    COUNTRY=$(echo "$JSON_DATA" | jq -r '.Info.Region.Name // "Unknown"' 2>/dev/null)
+    IP_TYPE=$(echo "$JSON_DATA" | jq -r '.Info.Type // "未知属性"' 2>/dev/null)
+    USAGE_TYPE=$(echo "$JSON_DATA" | jq -r '.Type.Usage.IPinfo // "未知场景"' 2>/dev/null)
+
+    local SCAM_SCORE ABUSE_SCORE IPQS_SCORE IP2L_SCORE FRAUD_RISK
+    SCAM_SCORE=$(echo "$JSON_DATA" | jq -r '.Score.SCAMALYTICS // "0"' 2>/dev/null)
+    ABUSE_SCORE=$(echo "$JSON_DATA" | jq -r '.Score.AbuseIPDB // "0"' 2>/dev/null)
+    IPQS_SCORE=$(echo "$JSON_DATA" | jq -r '.Score.IPQS // "0"' 2>/dev/null)
+    IP2L_SCORE=$(echo "$JSON_DATA" | jq -r '.Score.IP2LOCATION // "0"' 2>/dev/null)
+    FRAUD_RISK=$(echo "$JSON_DATA" | jq -r '.Score.ipapi // "0%"' 2>/dev/null)
+
+    [ "$SCAM_SCORE" == "null" ] || [ -z "$SCAM_SCORE" ] && SCAM_SCORE="N/A"
+    [ "$ABUSE_SCORE" == "null" ] || [ -z "$ABUSE_SCORE" ] && ABUSE_SCORE="N/A"
+    [ "$IPQS_SCORE" == "null" ] || [ -z "$IPQS_SCORE" ] && IPQS_SCORE="N/A"
+    [ "$IP2L_SCORE" == "null" ] || [ -z "$IP2L_SCORE" ] && IP2L_SCORE="N/A"
+    [ "$FRAUD_RISK" == "null" ] || [ -z "$FRAUD_RISK" ] && FRAUD_RISK="N/A"
+
+    local IS_PROXY="🟢 干净"
+    if echo "$JSON_DATA" | jq -e '.Factor.Proxy | to_entries | any(.value == true)' >/dev/null 2>&1 || \
+       echo "$JSON_DATA" | jq -e '.Factor.VPN | to_entries | any(.value == true)' >/dev/null 2>&1; then
+        IS_PROXY="🟡 疑似代理/VPN"
+    fi
+
+    local NF_STAT YT_STAT DP_STAT TK_STAT GPT_STAT APV_STAT
+    NF_STAT=$(parse_media "$JSON_DATA" "Netflix")
+    YT_STAT=$(parse_media "$JSON_DATA" "Youtube")
+    DP_STAT=$(parse_media "$JSON_DATA" "DisneyPlus")
+    TK_STAT=$(parse_media "$JSON_DATA" "TikTok")
+    GPT_STAT=$(parse_media "$JSON_DATA" "ChatGPT")
+    APV_STAT=$(parse_media "$JSON_DATA" "AmazonPrimeVideo")
+
+    local RAW_NF_STAT RAW_YT_REG RAW_YT_STAT
+    RAW_NF_STAT=$(echo "$JSON_DATA" | jq -r '.Media.Netflix.Status // "Unknown"' 2>/dev/null)
+    RAW_YT_REG=$(echo "$JSON_DATA" | jq -r '.Media.Youtube.Region // ""' 2>/dev/null)
+    RAW_YT_STAT=$(echo "$JSON_DATA" | jq -r '.Media.Youtube.Status // "Unknown"' 2>/dev/null)
+
+    local PORT25 P25_TEXT DNS_BLACK DNS_MARK
+    PORT25=$(echo "$JSON_DATA" | jq -r '.Mail.Port25 // "false"' 2>/dev/null)
+    [ "$PORT25" == "true" ] && P25_TEXT="✅ 畅通" || P25_TEXT="❌ 封堵"
+    DNS_BLACK=$(echo "$JSON_DATA" | jq -r '.Mail.DNSBlacklist.Blacklisted // "0"' 2>/dev/null)
+    DNS_MARK=$(echo "$JSON_DATA" | jq -r '.Mail.DNSBlacklist.Marked // "0"' 2>/dev/null)
+
+    local WARNING_MSG=""
+    if [[ "$RAW_YT_REG" == "CN" ]] || [[ "$RAW_YT_STAT" == *"中国"* ]]; then
+        WARNING_MSG=$'\n🚨 **[高危] 该节点已被 Google 判定为中国大陆 (送中)！**\n'
+    fi
+
+    local LOCAL_VER="${AGENT_VERSION:-未知}"
+    local CURRENT_TIME
+    CURRENT_TIME=$(date -u "+%Y-%m-%d %H:%M:%S UTC")
+
+    local LINK_IP
+    if [[ "$IP_ADDR" != *"*"* ]]; then
+        LINK_IP=$(net_strip_ip "$IP_ADDR")
+    elif [ -n "$NET_TARGET_PUBLIC_RAW" ] && [ "$NET_TARGET_PUBLIC_RAW" != "auto" ] && [[ "$NET_TARGET_PUBLIC_RAW" != dev:* ]]; then
+        LINK_IP="$NET_TARGET_PUBLIC_RAW"
+    else
+        LINK_IP=$(net_strip_ip "${PUBLIC_IP:-$IP_ADDR}")
+    fi
+
+    local REPORT="🎯 *IP-Sentinel 深海声呐报告*
+📍 节点：\`${slot_title}\`
 🌐 地址：\`${IP_ADDR}\`${WARNING_MSG}
 
 *🏢 物理身份与网络属性*
@@ -236,38 +250,50 @@ _👉 [🔍 详细信用图谱直达 (Scamalytics)](https://scamalytics.com/ip/$
 
 ⏱️ \`${CURRENT_TIME}\` | ⚙️ \`v${LOCAL_VER}\`"
 
-# [核心数据萃取] 剥离非数字残留，确保传给 Master 趋势数据库的纯净性
-SAFE_SCAM_SCORE=$(echo "$SCAM_SCORE" | tr -cd '0-9')
-[ -z "$SAFE_SCAM_SCORE" ] && SAFE_SCAM_SCORE="0"
+    local SAFE_SCAM_SCORE RAW_GOOG_STAT RAW_GPT_STAT S_GOOG S_NF S_GPT CB_DATA JSON_PAYLOAD
+    SAFE_SCAM_SCORE=$(echo "$SCAM_SCORE" | tr -cd '0-9')
+    [ -z "$SAFE_SCAM_SCORE" ] && SAFE_SCAM_SCORE="0"
 
-# 提取 Google(基于YouTube) 和 ChatGPT 的原生状态
-RAW_GOOG_STAT="${RAW_YT_REG:-$RAW_YT_STAT}"
-[ -z "$RAW_GOOG_STAT" ] && RAW_GOOG_STAT="未知"
-RAW_GPT_STAT=$(echo "$JSON_DATA" | jq -r '.Media.ChatGPT.Status // "未知"' 2>/dev/null)
+    RAW_GOOG_STAT="${RAW_YT_REG:-$RAW_YT_STAT}"
+    [ -z "$RAW_GOOG_STAT" ] && RAW_GOOG_STAT="未知"
+    RAW_GPT_STAT=$(echo "$JSON_DATA" | jq -r '.Media.ChatGPT.Status // "未知"' 2>/dev/null)
 
-# 废除可能导致中文字符截断乱码的强制限制，改用去隐形换行符的安全传递策略
-S_GOOG=$(echo "$RAW_GOOG_STAT" | tr -d '\n\r ')
-S_NF=$(echo "$RAW_NF_STAT" | tr -d '\n\r ')
-S_GPT=$(echo "$RAW_GPT_STAT" | tr -d '\n\r ')
-CB_DATA="svq|${NODE_NAME}|${SAFE_SCAM_SCORE}|${S_GOOG}|${S_NF}|${S_GPT}"
+    S_GOOG=$(echo "$RAW_GOOG_STAT" | tr -d '\n\r ')
+    S_NF=$(echo "$RAW_NF_STAT" | tr -d '\n\r ')
+    S_GPT=$(echo "$RAW_GPT_STAT" | tr -d '\n\r ')
+    CB_DATA="svq|${NODE_NAME}|${SAFE_SCAM_SCORE}|${S_GOOG}|${S_NF}|${S_GPT}"
 
-# 挂载内联键盘并直送指挥部
-JSON_PAYLOAD=$(jq -n \
-  --arg cid "$CHAT_ID" \
-  --arg txt "$REPORT" \
-  --arg cb "$CB_DATA" \
-  --arg cb_manage "manage:${NODE_NAME}" \
-  '{
-    chat_id: $cid,
-    text: $txt,
-    parse_mode: "Markdown",
-    disable_web_page_preview: true,
-    reply_markup: {
-      inline_keyboard: [
-        [{text: "📥 将本次体检录入趋势库", callback_data: $cb}],
-        [{text: "⚙️ 调出该节点控制台", callback_data: $cb_manage}]
-      ]
-    }
-  }')
+    JSON_PAYLOAD=$(jq -n \
+      --arg cid "$CHAT_ID" \
+      --arg txt "$REPORT" \
+      --arg cb "$CB_DATA" \
+      --arg cb_manage "manage:${NODE_NAME}" \
+      '{
+        chat_id: $cid,
+        text: $txt,
+        parse_mode: "Markdown",
+        disable_web_page_preview: true,
+        reply_markup: {
+          inline_keyboard: [
+            [{text: "📥 将本次体检录入趋势库", callback_data: $cb}],
+            [{text: "⚙️ 调出该节点控制台", callback_data: $cb_manage}]
+          ]
+        }
+      }')
 
-curl -s -X POST "${TG_API_URL}" -H "Content-Type: application/json" -d "$JSON_PAYLOAD" >/dev/null
+    curl -s -X POST "${TG_API_URL}" -H "Content-Type: application/json" -d "$JSON_PAYLOAD" >/dev/null
+}
+
+# ==========================================================
+# 4. 顺序遍历全部绑定出口 (规避第三方探针临时文件并发冲突，并即时回传卡片)
+# ==========================================================
+TARGET_LIST=()
+mapfile -t TARGET_LIST < <(net_list_targets)
+TOTAL_TARGETS=${#TARGET_LIST[@]}
+[ "$TOTAL_TARGETS" -eq 0 ] && exit 1
+
+idx=0
+for spec in "${TARGET_LIST[@]}"; do
+    idx=$((idx + 1))
+    run_quality_for_target "$spec" "$idx" "$TOTAL_TARGETS"
+done

@@ -5,12 +5,14 @@
 # 核心功能: TLS 隧道构建、HMAC 动态鉴权、防重放攻击、模块级零信任路由
 # ==========================================================
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="/opt/ip_sentinel"
 CONFIG_FILE="${INSTALL_DIR}/config.conf"
 IP_CACHE="${INSTALL_DIR}/core/.last_ip"
 
 [ ! -f "$CONFIG_FILE" ] && exit 1
 source "$CONFIG_FILE"
+[ -f "${SCRIPT_DIR}/net_bind.sh" ] && source "${SCRIPT_DIR}/net_bind.sh"
 
 # [战术核心] 若未配置司令部凭证，则判定为单机运行模式，主动进入休眠
 [ -z "$TG_TOKEN" ] || [ -z "$CHAT_ID" ] && exit 0
@@ -27,19 +29,40 @@ fi
 NODE_ALIAS="${NODE_ALIAS:-$NODE_NAME}"
 
 # ----------------------------------------------------------
-# [网络侦测] 实时公网 IP 嗅探与静默状态更新
+# [网络侦测] 实时多出口/双栈公网 IP 嗅探与静默状态更新
 # ----------------------------------------------------------
-RAW_IP=$(curl -${IP_PREF:-4} -s -m 5 api.ip.sb/ip | tr -d '[:space:]')
-
-# [防线/容灾] 为 IPv6 自动装载方括号护甲；API 失效时退回静态配置锚点
-if [ -n "$RAW_IP" ]; then
-    if [[ "$RAW_IP" == *":"* ]] && [[ "$RAW_IP" != *"["* ]]; then
-        AGENT_IP="[${RAW_IP}]"
-    else
-        AGENT_IP="$RAW_IP"
+AGENT_IP=""
+if type net_list_targets >/dev/null 2>&1; then
+    DAEMON_TARGETS=()
+    mapfile -t DAEMON_TARGETS < <(net_list_targets)
+    SNAPSHOT_IPS=()
+    for spec in "${DAEMON_TARGETS[@]}"; do
+        net_parse_target "$spec"
+        PROBED=$(net_probe_egress_ip "$NET_TARGET_PROTO" "$NET_TARGET_BIND_SRC" 4 || true)
+        if [ -n "$PROBED" ]; then
+            SNAPSHOT_IPS+=("$(net_wrap_ip "$PROBED")")
+        elif [ -n "$NET_TARGET_PUBLIC" ] && [ "$NET_TARGET_PUBLIC" != "auto" ]; then
+            SNAPSHOT_IPS+=("$NET_TARGET_PUBLIC")
+        fi
+    done
+    if [ ${#SNAPSHOT_IPS[@]} -gt 0 ]; then
+        AGENT_IP=$(IFS='_'; printf '%s' "${SNAPSHOT_IPS[*]}")
     fi
-else
-    AGENT_IP="${PUBLIC_IP:-${BIND_IP:-Unknown}}"
+fi
+
+if [ -z "$AGENT_IP" ]; then
+    RAW_IP=$(curl -${IP_PREF:-4} -s -m 5 api.ip.sb/ip | tr -d '[:space:]')
+
+    # [防线/容灾] 为 IPv6 自动装载方括号护甲；API 失效时退回静态配置锚点
+    if [ -n "$RAW_IP" ]; then
+        if [[ "$RAW_IP" == *":"* ]] && [[ "$RAW_IP" != *"["* ]]; then
+            AGENT_IP="[${RAW_IP}]"
+        else
+            AGENT_IP="$RAW_IP"
+        fi
+    else
+        AGENT_IP="${PUBLIC_IP:-${BIND_IP:-Unknown}}"
+    fi
 fi
 
 if [ -n "$AGENT_IP" ]; then
