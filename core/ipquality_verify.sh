@@ -51,6 +51,42 @@ ipquality_download_verified_file() {
     fi
 }
 
+ipquality_fetch_install_verified() {
+    local fetcher="$1"
+    local url="$2"
+    local expected="$3"
+    local destination="$4"
+    local destination_dir tmp_dir tmp_file
+
+    [[ "$url" == https://* ]] || return 2
+    [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || return 2
+    declare -F "$fetcher" >/dev/null 2>&1 || return 2
+    [ -n "$destination" ] || return 2
+
+    destination_dir=$(dirname -- "$destination") || return 1
+    mkdir -p -- "$destination_dir" || return 1
+    tmp_dir=$(umask 077; mktemp -d -- "${destination_dir}/.ipquality-update.XXXXXX") || return 1
+    chmod 700 -- "$tmp_dir" || { rm -rf -- "$tmp_dir"; return 1; }
+    tmp_file="${tmp_dir}/ip_probe.sh"
+
+    # The fetcher only writes inside this private directory, on the same filesystem as destination.
+    if ! (umask 077; "$fetcher" "$url" "$tmp_file"); then
+        rm -rf -- "$tmp_dir"
+        return 1
+    fi
+    if ! ipquality_verify_sha256 "$tmp_file" "$expected"; then
+        rm -rf -- "$tmp_dir"
+        return 1
+    fi
+    if ! chmod 700 -- "$tmp_file" || ! mv -f -- "$tmp_file" "$destination"; then
+        rm -rf -- "$tmp_dir"
+        return 1
+    fi
+
+    rm -rf -- "$tmp_dir"
+    return 0
+}
+
 ipquality_ensure_script() {
     local destination="$1"
     if (($# > 1)); then
