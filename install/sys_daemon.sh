@@ -24,9 +24,8 @@ do_clean_env() {
     rm -f /etc/local.d/ip_sentinel.start 2>/dev/null
 
     if [ "$UPGRADE_MODE" == "true" ]; then
-        # [v4.2.2 终极保障] 平滑升级时强制销毁旧版 TLS 证书与旧版 IP 缓存，逼迫下层组件重铸健康双栈装甲
-        rm -f "${INSTALL_DIR}/core/cert.pem" "${INSTALL_DIR}/core/key.pem" "${INSTALL_DIR}/core/.last_ip" 2>/dev/null
-        echo -e "🧹 历史底层缓存及残旧 TLS 证书已强制销毁，准备重铸安全装甲。"
+        # Old certificates and cache remain in place until the validated core replacement.
+        echo -e "📦 旧核心及其证书、缓存暂时保留，待新引擎校验通过后替换。"
 
         if [ "$KEEP_LOGS" == "false" ]; then
             rm -rf "${INSTALL_DIR}/logs" 2>/dev/null
@@ -36,7 +35,8 @@ do_clean_env() {
         fi
     else
         if [ -d "$INSTALL_DIR" ]; then
-            rm -rf "${INSTALL_DIR}/core" "${INSTALL_DIR}/data" "${INSTALL_DIR}/config.conf" "${INSTALL_DIR}/.last_ip" 2>/dev/null
+            # Keep the current core until the staged replacement and pinned IPQuality probe pass validation.
+            rm -rf "${INSTALL_DIR}/data" "${INSTALL_DIR}/config.conf" "${INSTALL_DIR}/.last_ip" 2>/dev/null
         fi
     fi
     echo -e "\033[32m✅ 环境清理完毕，幽灵进程已肃清！\033[0m"
@@ -62,13 +62,24 @@ do_deploy_core() {
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/mod_google.sh" -o "${TMP_CORE}/mod_google.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/mod_trust.sh" -o "${TMP_CORE}/mod_trust.sh"
     curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/mod_quality.sh" -o "${TMP_CORE}/mod_quality.sh"
+    curl -fsSL --connect-timeout 10 --retry 3 "${REPO_RAW_URL}/core/ipquality_verify.sh" -o "${TMP_CORE}/ipquality_verify.sh"
 
     # 🛡️ 终极自检墙：一旦任意文件缺失或长度为零，直接熔断放弃覆写，确保宿主不宕机
     if [ ! -s "${TMP_CORE}/runner.sh" ] || [ ! -s "${TMP_CORE}/net_bind.sh" ] || \
        [ ! -s "${TMP_CORE}/agent_daemon.sh" ] || [ ! -s "${TMP_CORE}/tg_report.sh" ] || \
-       [ ! -s "${TMP_CORE}/extract_report_stats.sh" ]; then
-        echo -e "\033[31m❌ 致命错误：核心代码拉取失败！网络阻断或 GitHub Raw 异常。\033[0m"
+       [ ! -s "${TMP_CORE}/extract_report_stats.sh" ] || [ ! -s "${TMP_CORE}/mod_quality.sh" ] || \
+       [ ! -s "${TMP_CORE}/updater.sh" ] || [ ! -s "${TMP_CORE}/ipquality_verify.sh" ]; then
+        echo -e "[31m❌ 致命错误：核心代码拉取失败！网络阻断或 GitHub Raw 异常。[0m"
         echo "🛡️ 防砖机制触发：已中止覆盖，旧版哨兵引擎仍安全存活中。"
+        rm -rf "$TMP_CORE"
+        exit 1
+    fi
+
+    # Validate the fixed external probe before stopping services or replacing/deleting the old core.
+    # shellcheck disable=SC1090
+    source "${TMP_CORE}/ipquality_verify.sh"
+    if ! ipquality_ensure_script "${TMP_CORE}/ip_probe.sh"; then
+        echo "❌ 固定 IPQuality 探针下载或 SHA-256 校验失败；旧 core 保持运行，已取消更新。" >&2
         rm -rf "$TMP_CORE"
         exit 1
     fi

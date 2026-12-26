@@ -20,25 +20,41 @@ else
 fi
 
 # ----------------------------------------------------------
-# 1. 智能拉取探针引擎 (防 RCE 与文件防伪校验，多出口共享一次下载)
+# ----------------------------------------------------------
+# 1. 固定版本探针加载 (校验失败时关闭，多出口共享一次已校验下载)
 # ----------------------------------------------------------
 PROBE_SCRIPT="${INSTALL_DIR}/core/ip_probe.sh"
+VERIFY_HELPER="${INSTALL_DIR}/core/ipquality_verify.sh"
+if [ ! -s "$VERIFY_HELPER" ]; then
+    echo "IPQuality verification helper is missing; probe will not run." >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+source "$VERIFY_HELPER"
 
-# [完整性校验] 验证本地残留脚本是否损坏 (防止因被墙或拦截导致本地缓存了无效的 HTML 报错页)
-if [ -f "$PROBE_SCRIPT" ] && ! grep -q "xykt" "$PROBE_SCRIPT" 2>/dev/null; then
-    rm -f "$PROBE_SCRIPT"
+TARGET_LIST=()
+mapfile -t TARGET_LIST < <(net_list_targets)
+PROBE_READY=false
+if [ -f "$PROBE_SCRIPT" ] && [ ! -L "$PROBE_SCRIPT" ] && \
+    ipquality_verify_sha256 "$PROBE_SCRIPT" "$IPQUALITY_SHA256"; then
+    PROBE_READY=true
+else
+    # 使用配置中的可用绑定路由尝试一次固定来源下载；同一份校验通过的文件供所有目标复用。
+    for spec in "${TARGET_LIST[@]}"; do
+        [ -z "$spec" ] && continue
+        if ! net_build_curl_args "$spec" "false"; then
+            continue
+        fi
+        if ipquality_ensure_script "$PROBE_SCRIPT" "${NET_CURL_ARGS[@]}"; then
+            PROBE_READY=true
+            break
+        fi
+    done
 fi
 
-if [ ! -s "$PROBE_SCRIPT" ]; then
-    # [首选防线] 严格遵守从官方主干拉取，捍卫纯净底线
-    curl -sL -m 10 "https://raw.githubusercontent.com/xykt/IPQuality/main/ip.sh" -o "$PROBE_SCRIPT" 2>/dev/null
-
-    # [文件防伪校验] 剔除因解析失效返回的污染文本，并降级至双栈 CDN 节点兜底
-    if ! grep -q "xykt" "$PROBE_SCRIPT" 2>/dev/null; then
-        rm -f "$PROBE_SCRIPT" 2>/dev/null
-        curl -sL -m 15 "https://IP.Check.Place" -o "$PROBE_SCRIPT" 2>/dev/null
-    fi
-    chmod +x "$PROBE_SCRIPT" 2>/dev/null
+if [ "$PROBE_READY" != "true" ]; then
+    echo "Pinned IPQuality download or SHA-256 verification failed; probe will not run." >&2
+    exit 1
 fi
 
 # ----------------------------------------------------------
@@ -285,10 +301,8 @@ _👉 [🔍 详细信用图谱直达 (Scamalytics)](https://scamalytics.com/ip/$
 }
 
 # ==========================================================
-# 4. 顺序遍历全部绑定出口 (规避第三方探针临时文件并发冲突，并即时回传卡片)
+# 4. 顺序遍历全部绑定出口 (规避探针临时文件并发冲突，并即时回传卡片)
 # ==========================================================
-TARGET_LIST=()
-mapfile -t TARGET_LIST < <(net_list_targets)
 TOTAL_TARGETS=${#TARGET_LIST[@]}
 [ "$TOTAL_TARGETS" -eq 0 ] && exit 1
 
