@@ -749,7 +749,16 @@ while true; do
                     BTNS="[$BTN_ACTION, $BTN_TOGGLE, $BTN_CONFIG, $BTN_DANGER]"
                     TEXT_MSG="⚙️ **目标锁定**: \`$TARGET_ALIAS\`\n(底层标识: \`$TARGET_NODE\`)\n🌐 IP 坐标: \`$A_IP\`\n🕒 档案登记时间: \`$LAST_SEEN\`\n\n请下达精确控制指令："
 
-                    render_ui "$CHAT_ID" "$MSG_ID" "$TEXT_MSG" "$BTNS"
+                    # 仅当点击来源是当前菜单面板时才替换原消息；
+                    # 从战报/日志/深海声呐/回执等卡片调出控制台时保留原消息及其按钮
+                    UI_MSG_ID=""
+                    if [ -n "$MSG_ID" ] && [ -f "${MASTER_DIR}/.last_ui_id" ]; then
+                        LAST_UI_ID=$(tr -d '[:space:]' < "${MASTER_DIR}/.last_ui_id")
+                        if [ -n "$LAST_UI_ID" ] && [ "$MSG_ID" = "$LAST_UI_ID" ]; then
+                            UI_MSG_ID="$MSG_ID"
+                        fi
+                    fi
+                    render_ui "$CHAT_ID" "$UI_MSG_ID" "$TEXT_MSG" "$BTNS"
                     ;;
 
                 toggle:*)
