@@ -62,16 +62,24 @@ updater_fetch() {
     for spec in "${UPDATER_TARGETS[@]}"; do
         [ -z "$spec" ] && continue
         if net_build_curl_args "$spec" "false"; then
-            curl "${NET_CURL_ARGS[@]}" --connect-timeout 8 -m 20 -sL "$url" -o "$out_file" 2>/dev/null
-            if [ -s "$out_file" ]; then
-                return 0
+            if curl "${NET_CURL_ARGS[@]}" --fail --location --silent --show-error \
+                --connect-timeout 8 --max-time 20 --retry 2 --retry-delay 1 \
+                --proto '=https' --proto-redir '=https' "$url" -o "$out_file" 2>/dev/null; then
+                [ -s "$out_file" ] && return 0
             fi
+            rm -f "$out_file" 2>/dev/null || true
         fi
     done
 
     # 全部绑定出口受阻时 (例如纯 IPv6 绑定拉取 GitHub)，降级默认路由兜底
-    curl --connect-timeout 8 -m 20 -sL "$url" -o "$out_file" 2>/dev/null
-    [ -s "$out_file" ]
+    if curl --fail --location --silent --show-error \
+        --connect-timeout 8 --max-time 20 --retry 2 --retry-delay 1 \
+        --proto '=https' --proto-redir '=https' "$url" -o "$out_file" 2>/dev/null && \
+        [ -s "$out_file" ]; then
+        return 0
+    fi
+    rm -f "$out_file" 2>/dev/null || true
+    return 1
 }
 
 # ==========================================================
@@ -140,19 +148,21 @@ if [ -n "$REGION_JSON_FILE" ] && [ -f "$REGION_JSON_FILE" ]; then
 fi
 
 # ==========================================================
-# [容灾校验] 外置供应链投毒防线与底层签名嗅探
+# [固定来源校验] 外置 IPQuality 探针仅通过固定 SHA-256 后更新
 # ==========================================================
-TMP_PROBE="/tmp/ip_sentinel_probe.sh"
-updater_fetch "https://raw.githubusercontent.com/xykt/IPQuality/main/ip.sh" "$TMP_PROBE" || true
-
-# 严格过滤无标识或 HTML 劫持阻断页面，免疫上游源的降级攻击
-if [ -s "$TMP_PROBE" ] && grep -q "xykt" "$TMP_PROBE" 2>/dev/null; then
-    mv "$TMP_PROBE" "${INSTALL_DIR}/core/ip_probe.sh"
-    chmod +x "${INSTALL_DIR}/core/ip_probe.sh"
-    log "Updater" "INFO " "✅ 深海声呐底层探针 (ip_probe.sh) 源文件安全对齐"
+VERIFY_HELPER="${INSTALL_DIR}/core/ipquality_verify.sh"
+PROBE_SCRIPT="${INSTALL_DIR}/core/ip_probe.sh"
+if [ ! -s "$VERIFY_HELPER" ]; then
+    log "Updater" "WARN " "❌ IPQuality 校验 helper 缺失，跳过探针更新"
 else
-    log "Updater" "WARN " "❌ 探针源文件拉取受损或遭投毒劫持，已触发防砖机制，保留本地旧版本"
-    rm -f "$TMP_PROBE" 2>/dev/null
+    # shellcheck disable=SC1090
+    source "$VERIFY_HELPER"
+    if ipquality_fetch_install_verified updater_fetch \
+        "$IPQUALITY_URL" "$IPQUALITY_SHA256" "$PROBE_SCRIPT"; then
+        log "Updater" "INFO " "✅ 固定提交的 IPQuality 探针已通过 SHA-256 校验并原子更新"
+    else
+        log "Updater" "WARN " "❌ 固定 IPQuality 下载或 SHA-256 校验失败，保留旧探针"
+    fi
 fi
 
 # ==========================================================
